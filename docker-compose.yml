@@ -1,0 +1,43 @@
+# Local n8n for LendLoop. Secrets come from .env (see .env.example). None are hard-coded here.
+services:
+  n8n:
+    image: n8nio/n8n:3.4.4
+    restart: unless-stopped
+    ports:
+      - "5678:5678"
+    environment:
+      N8N_HOST: ${N8N_HOST:-localhost}
+      N8N_PORT: "5678"
+      N8N_PROTOCOL: ${N8N_PROTOCOL:-http}
+      WEBHOOK_URL: ${WEBHOOK_URL:-http://localhost:5678/}
+      GENERIC_TIMEZONE: ${APP_TIMEZONE:-America/Los_Angeles}
+      TZ: ${APP_TIMEZONE:-America/Los_Angeles}
+      N8N_ENCRYPTION_KEY: ${N8N_ENCRYPTION_KEY:-}
+      # Local only: Code nodes read the webhook secret from the environment.
+      # Production should turn this back to true and move the secret into an n8n credential.
+      N8N_BLOCK_ENV_ACCESS_IN_NODE: "false"
+      NODE_FUNCTION_ALLOW_BUILTIN: crypto
+      N8N_DIAGNOSTICS_ENABLED: "false"
+      N8N_VERSION_NOTIFICATIONS_ENABLED: "false"
+      N8N_SECURE_COOKIE: "false"
+      N8N_EXECUTIONS_DATA_PRUNE: "true"
+      N8N_EXECUTIONS_DATA_MAX_AGE: "168"
+      LENDLOOP_WEBHOOK_SECRET: ${LENDLOOP_WEBHOOK_SECRET:-}
+      CONVEX_SITE_URL: ${CONVEX_SITE_URL:-}
+      APP_TIMEZONE: ${APP_TIMEZONE:-America/Los_Angeles}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - n8n_data:/home/node/.n8n
+      - ./n8n/workflows:/workflows:ro
+
+  tunnel:
+    profiles: ["tunnel"]
+    image: cloudflare/cloudflared:latest
+    command: tunnel --no-autoupdate --url http://n8n:5678
+    depends_on:
+      - n8n
+    restart: unless-stopped
+
+volumes:
+  n8n_data:

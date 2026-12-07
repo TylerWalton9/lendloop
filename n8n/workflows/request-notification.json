@@ -1,0 +1,246 @@
+{
+  "name": "LendLoop — Request notification",
+  "nodes": [
+    {
+      "id": "a0b1c2d3-0001-4000-8000-000000000001",
+      "name": "Note a0b1c2d3",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -40,
+        -280
+      ],
+      "parameters": {
+        "content": "## Request notification\n\nConvex signs the raw JSON body with HMAC-SHA256 (`v1=` hex of `timestamp.body`). This workflow checks that signature, logs a mock notification from only the fields in the payload, and writes an idempotent event back to Convex.\n\nThe shared secret is `$env.LENDLOOP_WEBHOOK_SECRET`. It is not stored in this file.\n\nAfter import: open the workflow menu, set **Error workflow** to **LendLoop — Error handler**, then publish this workflow and the error handler.",
+        "width": 460,
+        "height": 240
+      }
+    },
+    {
+      "id": "a0b1c2d3-0001-4000-8000-000000000002",
+      "name": "Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2.2,
+      "position": [
+        0,
+        80
+      ],
+      "webhookId": "a0b1c2d3-0001-4000-8000-0000000000aa",
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "lendloop-loan-event",
+        "responseMode": "responseNode",
+        "options": {
+          "rawBody": true
+        }
+      }
+    },
+    {
+      "id": "a0b1c2d3-0001-4000-8000-000000000003",
+      "name": "Verify signature",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        280,
+        80
+      ],
+      "parameters": {
+        "language": "javaScript",
+        "jsCode": "async function lendloopHmacHex(secret, message) {\n  const subtle = globalThis.crypto?.subtle;\n  if (!subtle) {\n    throw new Error(\"Web Crypto is not available to this n8n Code node.\");\n  }\n  const key = await subtle.importKey(\n    \"raw\",\n    new TextEncoder().encode(secret),\n    { name: \"HMAC\", hash: \"SHA-256\" },\n    false,\n    [\"sign\"],\n  );\n  const signature = await subtle.sign(\"HMAC\", key, new TextEncoder().encode(message));\n  return [...new Uint8Array(signature)].map((byte) => byte.toString(16).padStart(2, \"0\")).join(\"\");\n}\n\nfunction lendloopSafeEqual(left, right) {\n  const a = new TextEncoder().encode(left);\n  const b = new TextEncoder().encode(right);\n  const length = Math.max(a.length, b.length);\n  let diff = a.length === b.length ? 0 : 1;\n  for (let i = 0; i < length; i++) diff |= (a[i] ?? 0) ^ (b[i] ?? 0);\n  return diff === 0;\n}\n\nasync function lendloopSign(secret, rawBody, nowSeconds = Math.floor(Date.now() / 1000)) {\n  const timestamp = String(nowSeconds);\n  const signature = \"v1=\" + (await lendloopHmacHex(secret, `${timestamp}.${rawBody}`));\n  return { timestamp, signature, body: rawBody };\n}\n\nconst secret = $env.LENDLOOP_WEBHOOK_SECRET;\nif (!secret) throw new Error(\"LENDLOOP_WEBHOOK_SECRET is not set on the n8n instance\");\n\nconst item = $input.first();\nconst headers = item.json.headers ?? {};\nconst timestamp = String(headers[\"x-lendloop-timestamp\"] ?? \"\");\nconst signature = String(headers[\"x-lendloop-signature\"] ?? \"\").trim();\nif (!item.binary?.data) {\n  throw new Error(\"Missing raw body. Enable Raw Body on the Webhook node.\");\n}\nconst raw = (await this.helpers.getBinaryDataBuffer(0, \"data\")).toString(\"utf8\");\nconst now = Math.floor(Date.now() / 1000);\nif (!/^\\d+$/.test(timestamp) || Math.abs(now - Number(timestamp)) > 300) {\n  throw new Error(\"Rejected webhook: stale or missing timestamp\");\n}\nconst expected = \"v1=\" + (await lendloopHmacHex(secret, `${timestamp}.${raw}`));\nif (!lendloopSafeEqual(expected, signature)) {\n  throw new Error(\"Rejected webhook: invalid signature\");\n}\nlet payload;\ntry {\n  payload = JSON.parse(raw);\n} catch {\n  throw new Error(\"Rejected webhook: body is not JSON\");\n}\nreturn [{ json: { payload } }];"
+      },
+      "onError": "continueErrorOutput"
+    },
+    {
+      "id": "a0b1c2d3-0001-4000-8000-000000000004",
+      "name": "Mock notification",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        560,
+        0
+      ],
+      "parameters": {
+        "language": "javaScript",
+        "jsCode": "const payload = $input.first().json.payload;\nconst when = `${payload.startDate} to ${payload.endDate}`;\nconst text = {\n  pending: `${payload.counterpartyName} asked to borrow ${payload.toolName} (${payload.toolCategory}), ${when}.`,\n  approved: `${payload.counterpartyName} approved ${payload.toolName} (${when}).`,\n  declined: `${payload.counterpartyName} declined the request for ${payload.toolName}.`,\n  cancelled: `${payload.counterpartyName} cancelled the request for ${payload.toolName}.`,\n  returned: `${payload.toolName} was marked returned.`,\n}[payload.status] ?? `${payload.toolName} is now ${payload.status}.`;\nconst address = payload.notifyEmail || \"no email on file\";\nconst message = `To ${payload.notifyName} <${address}> (${payload.notifyRole}): ${text}`;\nreturn [{\n  json: {\n    message,\n    loanId: payload.loanId,\n    eventId: payload.eventId,\n    channel: \"mock\",\n  },\n}];"
+      }
+    },
+    {
+      "id": "a0b1c2d3-0001-4000-8000-000000000005",
+      "name": "Sign notification write-back",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        840,
+        0
+      ],
+      "parameters": {
+        "language": "javaScript",
+        "jsCode": "async function lendloopHmacHex(secret, message) {\n  const subtle = globalThis.crypto?.subtle;\n  if (!subtle) {\n    throw new Error(\"Web Crypto is not available to this n8n Code node.\");\n  }\n  const key = await subtle.importKey(\n    \"raw\",\n    new TextEncoder().encode(secret),\n    { name: \"HMAC\", hash: \"SHA-256\" },\n    false,\n    [\"sign\"],\n  );\n  const signature = await subtle.sign(\"HMAC\", key, new TextEncoder().encode(message));\n  return [...new Uint8Array(signature)].map((byte) => byte.toString(16).padStart(2, \"0\")).join(\"\");\n}\n\nfunction lendloopSafeEqual(left, right) {\n  const a = new TextEncoder().encode(left);\n  const b = new TextEncoder().encode(right);\n  const length = Math.max(a.length, b.length);\n  let diff = a.length === b.length ? 0 : 1;\n  for (let i = 0; i < length; i++) diff |= (a[i] ?? 0) ^ (b[i] ?? 0);\n  return diff === 0;\n}\n\nasync function lendloopSign(secret, rawBody, nowSeconds = Math.floor(Date.now() / 1000)) {\n  const timestamp = String(nowSeconds);\n  const signature = \"v1=\" + (await lendloopHmacHex(secret, `${timestamp}.${rawBody}`));\n  return { timestamp, signature, body: rawBody };\n}\n\nconst secret = $env.LENDLOOP_WEBHOOK_SECRET;\nif (!secret) throw new Error(\"LENDLOOP_WEBHOOK_SECRET is not set on the n8n instance\");\nconst base = String($env.CONVEX_SITE_URL || \"\").replace(/\\/$/, \"\");\nif (!base) throw new Error(\"CONVEX_SITE_URL is not set on the n8n instance\");\nconst item = $input.first().json;\nconst rawBody = JSON.stringify({\n  idempotencyKey: `notify:${item.eventId}`,\n  loanId: item.loanId,\n  eventId: item.eventId,\n  channel: \"mock\",\n});\nconst signed = await lendloopSign(secret, rawBody);\nreturn [{\n  json: {\n    ...signed,\n    url: `${base}/n8n/notifications`,\n    message: item.message,\n  },\n}];"
+      }
+    },
+    {
+      "id": "a0b1c2d3-0001-4000-8000-000000000006",
+      "name": "Record notification",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1140,
+        0
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 3000,
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $json.url }}",
+        "sendHeaders": true,
+        "specifyHeaders": "keypair",
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-Lendloop-Timestamp",
+              "value": "={{ $json.timestamp }}"
+            },
+            {
+              "name": "X-Lendloop-Signature",
+              "value": "={{ $json.signature }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "raw",
+        "rawContentType": "application/json",
+        "body": "={{ $json.body }}",
+        "options": {}
+      }
+    },
+    {
+      "id": "a0b1c2d3-0001-4000-8000-000000000007",
+      "name": "Respond 200",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        1420,
+        0
+      ],
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={\"ok\":true}",
+        "options": {
+          "responseCode": 200
+        }
+      }
+    },
+    {
+      "id": "a0b1c2d3-0001-4000-8000-000000000008",
+      "name": "Reject webhook",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        560,
+        240
+      ],
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={\"ok\":false,\"error\":\"unauthorized\"}",
+        "options": {
+          "responseCode": 401
+        }
+      }
+    },
+    {
+      "id": "a0b1c2d3-0001-4000-8000-000000000009",
+      "name": "Mark rejected",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        840,
+        240
+      ],
+      "parameters": {
+        "language": "javaScript",
+        "jsCode": "const item = $input.first().json;\nconst message = item.error?.message || item.message || \"LendLoop webhook rejected\";\nthrow new Error(String(message));"
+      }
+    }
+  ],
+  "connections": {
+    "Webhook": {
+      "main": [
+        [
+          {
+            "node": "Verify signature",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Verify signature": {
+      "main": [
+        [
+          {
+            "node": "Mock notification",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Reject webhook",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Mock notification": {
+      "main": [
+        [
+          {
+            "node": "Sign notification write-back",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Sign notification write-back": {
+      "main": [
+        [
+          {
+            "node": "Record notification",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Record notification": {
+      "main": [
+        [
+          {
+            "node": "Respond 200",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Reject webhook": {
+      "main": [
+        [
+          {
+            "node": "Mark rejected",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "pinData": {},
+  "settings": {
+    "executionOrder": "v1",
+    "timezone": "America/Los_Angeles"
+  }
+}

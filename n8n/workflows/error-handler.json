@@ -1,0 +1,110 @@
+{
+  "name": "LendLoop — Error handler",
+  "nodes": [
+    {
+      "id": "c0b1c2d3-0001-4000-8000-000000000001",
+      "name": "Note c0b1c2d3",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -40,
+        -220
+      ],
+      "parameters": {
+        "content": "## Error handler\n\nAttach this as the Error workflow on the other two LendLoop workflows. Do not set this workflow as its own error workflow.\n\nIt signs a short failure record (workflow name, node, message, execution id) and stores it once per execution. Retries do not duplicate the row. The same failure stays visible in n8n's Executions list.",
+        "width": 460,
+        "height": 240
+      }
+    },
+    {
+      "id": "c0b1c2d3-0001-4000-8000-000000000002",
+      "name": "Error trigger",
+      "type": "n8n-nodes-base.errorTrigger",
+      "typeVersion": 1,
+      "position": [
+        0,
+        80
+      ],
+      "parameters": {}
+    },
+    {
+      "id": "c0b1c2d3-0001-4000-8000-000000000003",
+      "name": "Format error",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        280,
+        80
+      ],
+      "parameters": {
+        "language": "javaScript",
+        "jsCode": "async function lendloopHmacHex(secret, message) {\n  const subtle = globalThis.crypto?.subtle;\n  if (!subtle) {\n    throw new Error(\"Web Crypto is not available to this n8n Code node.\");\n  }\n  const key = await subtle.importKey(\n    \"raw\",\n    new TextEncoder().encode(secret),\n    { name: \"HMAC\", hash: \"SHA-256\" },\n    false,\n    [\"sign\"],\n  );\n  const signature = await subtle.sign(\"HMAC\", key, new TextEncoder().encode(message));\n  return [...new Uint8Array(signature)].map((byte) => byte.toString(16).padStart(2, \"0\")).join(\"\");\n}\n\nfunction lendloopSafeEqual(left, right) {\n  const a = new TextEncoder().encode(left);\n  const b = new TextEncoder().encode(right);\n  const length = Math.max(a.length, b.length);\n  let diff = a.length === b.length ? 0 : 1;\n  for (let i = 0; i < length; i++) diff |= (a[i] ?? 0) ^ (b[i] ?? 0);\n  return diff === 0;\n}\n\nasync function lendloopSign(secret, rawBody, nowSeconds = Math.floor(Date.now() / 1000)) {\n  const timestamp = String(nowSeconds);\n  const signature = \"v1=\" + (await lendloopHmacHex(secret, `${timestamp}.${rawBody}`));\n  return { timestamp, signature, body: rawBody };\n}\n\nconst secret = $env.LENDLOOP_WEBHOOK_SECRET;\nif (!secret) throw new Error(\"LENDLOOP_WEBHOOK_SECRET is not set on the n8n instance\");\nconst base = String($env.CONVEX_SITE_URL || \"\").replace(/\\/$/, \"\");\nif (!base) throw new Error(\"CONVEX_SITE_URL is not set on the n8n instance\");\nconst root = $input.first().json;\nconst execution = root.execution ?? {};\nconst workflow = root.workflow ?? {};\nconst workflowName = String(workflow.name ?? \"unknown\");\nconst executionId = String(execution.id ?? \"unknown\");\nconst nodeName = String(execution.lastNodeExecuted ?? \"unknown\");\nconst message = String(execution.error?.message ?? \"Unknown workflow error\").slice(0, 500);\nconst rawBody = JSON.stringify({\n  idempotencyKey: `error:${workflowName}:${executionId}`,\n  workflowName,\n  nodeName,\n  message,\n});\nconst signed = await lendloopSign(secret, rawBody);\nreturn [{ json: { ...signed, url: `${base}/n8n/errors` } }];"
+      }
+    },
+    {
+      "id": "c0b1c2d3-0001-4000-8000-000000000004",
+      "name": "Record workflow error",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        580,
+        80
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 3000,
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $json.url }}",
+        "sendHeaders": true,
+        "specifyHeaders": "keypair",
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-Lendloop-Timestamp",
+              "value": "={{ $json.timestamp }}"
+            },
+            {
+              "name": "X-Lendloop-Signature",
+              "value": "={{ $json.signature }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "raw",
+        "rawContentType": "application/json",
+        "body": "={{ $json.body }}",
+        "options": {}
+      }
+    }
+  ],
+  "connections": {
+    "Error trigger": {
+      "main": [
+        [
+          {
+            "node": "Format error",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Format error": {
+      "main": [
+        [
+          {
+            "node": "Record workflow error",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "pinData": {},
+  "settings": {
+    "executionOrder": "v1",
+    "timezone": "America/Los_Angeles"
+  }
+}
